@@ -599,7 +599,11 @@ const img = g.createImageData(c.width, c.height);
 </select>
 <div id="picked" style="display:none;width:10px;height:10px"></div>
 <div id="touch" style="display:none;width:10px;height:10px"></div>
-<script>if (navigator.maxTouchPoints > 0) document.getElementById('touch').style.display='block'</script>`))
+<div id="httponly" style="display:none;width:10px;height:10px"></div>
+<script>
+if (navigator.maxTouchPoints > 0) document.getElementById('touch').style.display='block';
+if (document.cookie === '') document.getElementById('httponly').style.display='block';
+</script>`))
 	}))
 	defer srv.Close()
 
@@ -671,6 +675,12 @@ const img = g.createImageData(c.width, c.height);
 	mu.Lock()
 	is.True(!strings.Contains(gotUA, "iPhone"))
 	mu.Unlock()
+
+	// The server receives BROWSE_COOKIE, and page scripts cannot read it
+	// through document.cookie: #httponly shows only when document.cookie
+	// is empty.
+	err = run([]string{"-out", out, "-wait", "200ms", srv.URL + "/page", "wait=#httponly"})
+	is.NoErr(err)
 
 	// -phone: two device pixels per CSS pixel, a phone user agent on the
 	// request, and a touch screen the page can see. wait=#touch is the

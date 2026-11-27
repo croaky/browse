@@ -21,7 +21,8 @@ type page struct {
 }
 
 // cookie is one cookie the run sets before the first navigation. The
-// URL scopes it, so Chrome sends it to that host and no other.
+// URL scopes it and HttpOnly hides it from scripts, so Chrome sends it
+// to that host and no other and document.cookie does not expose it.
 type cookie struct {
 	Name  string
 	Value string
@@ -100,7 +101,7 @@ func (p *page) setCookies(ctx context.Context, url string, cookies []cookie) err
 		var res struct {
 			Success bool `json:"success"`
 		}
-		params := map[string]any{"name": ck.Name, "value": ck.Value, "url": url}
+		params := map[string]any{"name": ck.Name, "value": ck.Value, "url": url, "httpOnly": true}
 		if err := p.call(ctx, "Network.setCookie", params, &res); err != nil {
 			return err
 		}

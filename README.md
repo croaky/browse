@@ -122,8 +122,9 @@ BROWSE_COOKIE='session=abc123' browse http://localhost:3000/
 ```
 
 `BROWSE_COOKIE` is the shape of a `Cookie` header: `name=value` pairs
-separated by semicolons, set for the URL's host. Chrome sends each
-cookie to that host and no other.
+separated by semicolons, set `HttpOnly` for the URL's host. Chrome
+sends each cookie to that host and no other, and page scripts cannot
+read it through `document.cookie`.
 
 There is no header variable. Chrome sends an extra header to every
 host the page contacts: each third-party script, font, image, and

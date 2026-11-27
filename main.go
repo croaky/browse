@@ -38,10 +38,11 @@
 //
 //	BROWSE_COOKIE  cookies for the URL's host: name=value; name2=value2
 //
-// Chrome sends each cookie to the URL's host and no other. There is no
-// header variable: Chrome sends an extra header to every host the page
-// contacts, so a token in it goes to each third-party script and
-// redirect target too.
+// Chrome sets each cookie HttpOnly for the URL's host, so it sends the
+// cookie to that host and no other and page scripts cannot read it
+// through document.cookie. There is no header variable: Chrome sends
+// an extra header to every host the page contacts, so a token in it
+// goes to each third-party script and redirect target too.
 //
 // The browser is a pinned chrome-headless-shell from Chrome for
 // Testing, downloaded once into the user cache directory. -chrome or
