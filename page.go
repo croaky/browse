@@ -281,21 +281,21 @@ func (p *page) selectOption(ctx context.Context, selector, text string) error {
 	sel, _ := json.Marshal(selector, lenient)
 	want, _ := json.Marshal(text, lenient)
 	expr := fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
+		const cut = v => {
+			const s = "" + v;
+			let t = "";
+			for (let i = 0; i < s.length && i < %[3]d; i++) t += s[i];
+			return t;
+		};
+		const el = document.querySelector(%[1]s);
 		if (!el) return {found: false};
-		const tag = el.tagName.toLowerCase();
+		const tag = cut(el.tagName).toLowerCase();
 		if (tag !== "select") return {found: true, tag};
 		const opts = el.options, n = opts.length;
 		let opt = null;
 		for (let i = 0; i < n && !opt; i++) if (opts[i].value === %[2]s) opt = opts[i];
 		for (let i = 0; i < n && !opt; i++) if (opts[i].label.trim() === %[2]s) opt = opts[i];
 		if (!opt) {
-			const cut = v => {
-				const s = "" + v;
-				let t = "";
-				for (let i = 0; i < s.length && i < %[3]d; i++) t += s[i];
-				return t;
-			};
 			const options = [];
 			for (let i = 0; i < n && i < %[4]d; i++) {
 				options[i] = {value: cut(opts[i].value), label: cut(opts[i].label.trim())};
@@ -331,13 +331,11 @@ func (p *page) selectOption(ctx context.Context, selector, text string) error {
 
 // A select= action that matches no option names the first
 // maxOptionHints options, each cut to maxHintChars characters, and
-// the count of the rest. The page chooses how many options it has and
-// how long each one is. So the script cuts the list before it crosses
-// the protocol, and optionList cuts it again in Go. The script reads
-// each string by index, joins with +, and stores by index, so a page
-// that replaces a method such as String.prototype.slice or
-// Array.prototype.push cannot widen the cut. Whatever a page does to
-// the script, optionList and diagnostic in main still bound the text.
+// the count of the rest. The script cuts tag and each option before
+// they cross the protocol to keep normal replies small. A page that
+// replaces built-in prototypes or document.querySelector can still
+// send a larger reply, so maxMessageBytes in cdp.go bounds what Go
+// reads, and optionList and diagnostic in main bound the printed text.
 const (
 	maxOptionHints = 8
 	maxHintChars   = 200
@@ -399,8 +397,17 @@ func (p *page) waitFor(ctx context.Context, selector string, budget time.Duratio
 	}
 }
 
+// maxFullWidth and maxFullHeight bound the capture clip of -full in
+// CSS pixels. The page chooses its document size, so without a limit
+// it chooses the size of the PNG Chrome sends and browse writes.
+const (
+	maxFullWidth  = 4096
+	maxFullHeight = 16384
+)
+
 // screenshot returns a PNG of the viewport, or of the whole document
-// when full is set.
+// when full is set, clipped to maxFullWidth by maxFullHeight CSS
+// pixels.
 func (p *page) screenshot(ctx context.Context, full bool) ([]byte, error) {
 	params := map[string]any{"format": "png"}
 	if full {
@@ -415,7 +422,11 @@ func (p *page) screenshot(ctx context.Context, full bool) ([]byte, error) {
 		}
 		params["captureBeyondViewport"] = true
 		params["clip"] = map[string]any{
-			"x": 0, "y": 0, "width": m.Size.Width, "height": m.Size.Height, "scale": 1,
+			"x":      0,
+			"y":      0,
+			"width":  min(m.Size.Width, maxFullWidth),
+			"height": min(m.Size.Height, maxFullHeight),
+			"scale":  1,
 		}
 	}
 	var res struct {

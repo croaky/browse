@@ -98,7 +98,8 @@ no option names the first 8 options and counts the rest. A run past
   screen, and an iPhone user agent, so a page built for a phone
   renders and behaves as it does on one. `-width` or `-height` beside
   it changes one dimension.
-- `-full`: capture the whole document, not the viewport.
+- `-full`: capture the whole document, not the viewport, clipped at
+  4,096 by 16,384 CSS pixels.
 - `-out <path>`: where to write the PNG.
 - `-steps`: also write a PNG after each action, beside the main PNG.
   `help.png` with two actions gives `help-1-click.png` and
@@ -266,8 +267,9 @@ what it changes on the page.
 The DevTools Protocol client is about 250 lines in `cdp.go`. It speaks
 to Chrome over `--remote-debugging-pipe`: JSON messages on file
 descriptors 3 and 4, each ended by a NUL byte. A pipe rather than a
-port, so two runs at once do not race for a port and nothing listens
-on the machine.
+port, so two runs at once do not race for a port and nothing listens on
+the machine. `browse` accepts at most 64 MB for one DevTools message
+and stops the run if Chrome sends more.
 
 The tool calls nineteen protocol methods. A library such as `chromedp`
 brings generated bindings for the whole protocol, tens of megabytes in

@@ -514,6 +514,74 @@ func TestCallInvalidUTF8(t *testing.T) {
 	is.Eq(<-pipe.got, `{"id":1,"method":"Runtime.evaluate","params":{"expression":"a`+"\uFFFD"+`b"}}`+"\x00")
 }
 
+// countingReader counts the bytes read from r.
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+// TestReadMessageLimit runs everywhere. A DevTools message past the
+// limit ends the run with a fixed error that names the limit and holds
+// no page text, and readMessage stops without buffering the rest.
+func TestReadMessageLimit(t *testing.T) {
+	is := is.New(t)
+
+	// A message at the exact limit succeeds.
+	exact := strings.Repeat("a", 1024) + "\x00"
+	got, err := readMessage(bufio.NewReaderSize(strings.NewReader(exact), 64), 1024)
+	is.NoErr(err)
+	is.Eq(len(got), 1024)
+
+	// A message past the limit fails without reading the rest.
+	big := strings.Repeat("a", 1<<20) + "\x00"
+	cr := &countingReader{r: strings.NewReader(big)}
+	_, err = readMessage(bufio.NewReaderSize(cr, 64), 1024)
+	is.True(errors.Is(err, errMessageTooLarge))
+	is.True(cr.n <= 1024+64)
+
+	// Through chrome.read and chrome.call, the error names the limit
+	// and holds neither page text nor Chrome's stderr.
+	pr, pw := io.Pipe()
+	cr = &countingReader{r: pr}
+	pipe := &replyPipe{
+		w:     pw,
+		reply: `{"id":1,"result":{"value":"` + strings.Repeat("a", 1<<20) + `"}}`,
+		got:   make(chan string, 1),
+	}
+	tail := &stderrTail{}
+	_, _ = tail.Write([]byte("page console text\n"))
+	exited := make(chan struct{})
+	close(exited)
+	c := &chrome{
+		w:          pipe,
+		r:          bufio.NewReaderSize(cr, 64),
+		maxMessage: 1024,
+		stderr:     tail,
+		exited:     exited,
+		pending:    map[int]chan incoming{},
+		closed:     make(chan struct{}),
+	}
+	go c.read()
+	defer pr.Close()
+	defer pw.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = c.call(ctx, "", "Runtime.evaluate", nil, nil)
+	<-c.closed
+	is.HasErr(err)
+	is.Eq(err.Error(), "Runtime.evaluate: chrome message exceeds 1024 bytes")
+	is.True(!strings.Contains(err.Error(), "chrome said"))
+	is.True(!strings.Contains(err.Error(), "aaaa"))
+	is.True(cr.n <= 1024+64)
+}
+
 func TestSlug(t *testing.T) {
 	is := is.New(t)
 
@@ -576,6 +644,25 @@ const img = g.createImageData(c.width, c.height);
   g.putImageData(img, 0, 0);
   requestAnimationFrame(paint);
 })();
+</script>`))
+			return
+		case "/bigtag":
+			// A page that replaces document.querySelector and returns a
+			// multi-megabyte tagName.
+			_, _ = w.Write([]byte(`<!doctype html><script>document.querySelector = () => ({ tagName: "A".repeat(4 << 20) });</script>`))
+			return
+		case "/tall":
+			// A tall, incompressible canvas past maxFullHeight CSS pixels.
+			_, _ = w.Write([]byte(`<!doctype html>
+<body style="margin:0"><canvas id="c" width="320" height="20000"></canvas><script>
+const c = document.getElementById("c"), g = c.getContext("2d");
+const img = g.createImageData(c.width, c.height), d = img.data;
+let x = 1;
+for (let i = 0; i < d.length; i += 4) {
+  x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+  d[i] = x & 255; d[i+1] = (x >>> 8) & 255; d[i+2] = (x >>> 16) & 255; d[i+3] = 255;
+}
+g.putImageData(img, 0, 0);
 </script>`))
 			return
 		}
@@ -739,6 +826,26 @@ if (document.cookie === '') document.getElementById('httponly').style.display='b
 	is.True(len(diagnostic(err)) <= maxDiagnostic+len("... (99999999 more bytes)"))
 	err = run([]string{"-out", out, srv.URL + "/many", "select=#pick:value4095"})
 	is.NoErr(err)
+
+	// A page that replaces document.querySelector and returns a
+	// multi-megabyte tagName still produces a short error within bounds.
+	err = run([]string{"-out", out, srv.URL + "/bigtag", "select=#x:y"})
+	is.HasErr(err)
+	is.True(strings.Contains(err.Error(), "not <select>"))
+	is.True(len(err.Error()) < 1024)
+
+	// -full clips a very tall, incompressible page to maxFullHeight CSS
+	// pixels so the PNG and memory stay under the bound.
+	tallOut := filepath.Join(dir, "tall.png")
+	err = run([]string{"-width", "320", "-height", "240", "-full", "-out", tallOut, srv.URL + "/tall"})
+	is.NoErr(err)
+	tallData, err := os.ReadFile(tallOut)
+	is.NoErr(err)
+	is.True(len(tallData) < maxMessageBytes)
+	tallImg, err := png.Decode(bytes.NewReader(tallData))
+	is.NoErr(err)
+	is.Eq(tallImg.Bounds().Dx(), 320)
+	is.Eq(tallImg.Bounds().Dy(), maxFullHeight)
 
 	// A page that repaints without end cannot hold the run past
 	// -timeout: the frame limit bounds the recording, and the encode

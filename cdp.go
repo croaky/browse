@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,12 +27,13 @@ import (
 // same id with a result or an error, or no id and a method when it is
 // an event. This file knows that and nothing about any method.
 type chrome struct {
-	cmd     *exec.Cmd
-	dataDir string
-	w       io.WriteCloser
-	r       *bufio.Reader
-	stderr  *stderrTail
-	exited  chan struct{}
+	cmd        *exec.Cmd
+	dataDir    string
+	w          io.WriteCloser
+	r          *bufio.Reader
+	maxMessage int
+	stderr     *stderrTail
+	exited     chan struct{}
 
 	mu      sync.Mutex
 	nextID  int
@@ -213,24 +215,70 @@ func launch(ctx context.Context, path string, width, height int) (*chrome, error
 	return c, nil
 }
 
+// maxMessageBytes is the largest DevTools message read accepts from
+// Chrome. A page can choose the size of a Runtime.evaluate reply or a
+// screenshot, so without a limit it chooses the memory of browse and
+// can force an out-of-memory exit that leaves the temporary profile
+// directory behind.
+const maxMessageBytes = 64 << 20
+
+var errMessageTooLarge = errors.New("chrome message exceeds limit")
+
+// readMessage reads one NUL-terminated JSON message of at most limit
+// bytes from r, excluding the trailing NUL. A message past limit
+// returns an error without buffering the rest.
+func readMessage(r *bufio.Reader, limit int) ([]byte, error) {
+	var msg []byte
+	for {
+		frag, err := r.ReadSlice(0)
+		if err == nil {
+			body := frag[:len(frag)-1]
+			if len(msg)+len(body) > limit {
+				return nil, fmt.Errorf("chrome message exceeds %d bytes: %w", limit, errMessageTooLarge)
+			}
+			if len(msg) == 0 {
+				return append([]byte(nil), body...), nil
+			}
+			return append(msg, body...), nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if len(msg)+len(frag) > limit {
+				return nil, fmt.Errorf("chrome message exceeds %d bytes: %w", limit, errMessageTooLarge)
+			}
+			msg = append(msg, frag...)
+			continue
+		}
+		return nil, err
+	}
+}
+
 // read is the one goroutine that reads the pipe. A reply goes to the
 // call waiting on its id. An event goes to every subscription that
 // named it. Anything else is dropped: Chrome sends events nobody asked
 // for, and a reader that stalled on them would stall every call.
 func (c *chrome) read() {
 	defer close(c.closed)
+	limit := c.maxMessage
+	if limit == 0 {
+		limit = maxMessageBytes
+	}
 	for {
-		raw, err := c.r.ReadBytes(0)
+		raw, err := readMessage(c.r, limit)
 		if err != nil {
-			// Give Chrome a moment to exit, so its last stderr line is
-			// in the error. A Chrome that fails at start says why there.
-			select {
-			case <-c.exited:
-			case <-time.After(2 * time.Second):
-			}
-			readErr := fmt.Errorf("chrome closed the connection: %w", err)
-			if reason := c.stderr.reason(); reason != "" {
-				readErr = fmt.Errorf("%w; chrome said: %s", readErr, reason)
+			var readErr error
+			if errors.Is(err, errMessageTooLarge) {
+				readErr = fmt.Errorf("chrome message exceeds %d bytes", limit)
+			} else {
+				// Give Chrome a moment to exit, so its last stderr line is
+				// in the error. A Chrome that fails at start says why there.
+				select {
+				case <-c.exited:
+				case <-time.After(2 * time.Second):
+				}
+				readErr = fmt.Errorf("chrome closed the connection: %w", err)
+				if reason := c.stderr.reason(); reason != "" {
+					readErr = fmt.Errorf("%w; chrome said: %s", readErr, reason)
+				}
 			}
 			c.mu.Lock()
 			c.readErr = readErr
@@ -247,7 +295,6 @@ func (c *chrome) read() {
 			c.mu.Unlock()
 			return
 		}
-		raw = raw[:len(raw)-1]
 		var m incoming
 		if err := json.Unmarshal(raw, &m, lenient); err != nil {
 			continue
