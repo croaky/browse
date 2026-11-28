@@ -153,28 +153,9 @@ compile, and a laptop proves the browser. A change to `cdp.go`,
 
 ## Threat model
 
-Judge each security finding against this model. A finding needs a
-named attacker from the list, a consequence, and a boundary.
-
-The assets are the secrets in `BROWSE_COOKIE`, the files and the
-environment of the user who runs `browse`, and the text on stderr. A
-person or an agent reads that text and acts on it.
-
-The attackers:
-
-1. The page and every host it contacts: third-party scripts, images,
-   frames, and redirect targets.
-2. Text that an agent reads and that chooses the URL or the actions,
-   such as a prompt injection in an issue.
-3. A network peer on the path of the shell download, such as a plain
-   HTTP proxy. TLS protects the bytes of the shell. It does not
-   protect the text of an error.
-4. A local account on a shared Linux host, against the README install
-   steps.
-
-Out of scope: an attacker who already runs commands as the user, a
-Chrome renderer exploit, and the integrity of the shell download,
-which the README section "The browser" explains.
+`SECURITY.md` holds the threat model, assets, adversaries, and accepted
+risks. Judge each security finding against it. A finding needs a named
+attacker from that list, a consequence, and a boundary.
 
 ## Security boundaries
 
