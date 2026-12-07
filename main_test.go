@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"image"
@@ -19,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -582,6 +585,95 @@ func TestReadMessageLimit(t *testing.T) {
 	is.True(cr.n <= 1024+64)
 }
 
+// TestEvalLimit runs everywhere. A Runtime.evaluate reply larger than
+// maxEvalBytes stops before any typed decode with a fixed error that
+// holds no page text.
+func TestEvalLimit(t *testing.T) {
+	is := is.New(t)
+
+	big := jsontext.Value(`{"result":{"value":"` + strings.Repeat("a", maxEvalBytes) + `"}}`)
+	var out string
+	err := decodeEval(big, &out)
+	is.HasErr(err)
+	is.Eq(err.Error(), fmt.Sprintf("javascript result exceeds %d bytes", maxEvalBytes))
+	is.True(!strings.Contains(err.Error(), "aaaa"))
+
+	// Through chrome.call and page.eval, the large reply stops before
+	// decoding into the caller's struct.
+	pr, pw := io.Pipe()
+	pipe := &replyPipe{
+		w:     pw,
+		reply: `{"id":1,"result":{"result":{"value":{"options":[` + strings.Repeat("{},", maxEvalBytes/3) + `{}]}}}}`,
+		got:   make(chan string, 1),
+	}
+	exited := make(chan struct{})
+	close(exited)
+	c := &chrome{
+		w:       pipe,
+		r:       bufio.NewReader(pr),
+		stderr:  &stderrTail{},
+		exited:  exited,
+		pending: map[int]chan incoming{},
+		closed:  make(chan struct{}),
+	}
+	go c.read()
+	defer pr.Close()
+	defer pw.Close()
+
+	p := &page{c: c}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var res struct {
+		Options optionHints `json:"options"`
+	}
+	err = p.eval(ctx, "1", &res)
+	is.HasErr(err)
+	is.Eq(err.Error(), fmt.Sprintf("javascript result exceeds %d bytes", maxEvalBytes))
+	is.Eq(len(res.Options), 0)
+}
+
+// TestOptionHintsLimit runs everywhere. Decoding an options array keeps
+// at most maxOptionHints elements and skips the rest, so an array of
+// one million empty objects allocates constant heap instead of growing
+// a slice for every element.
+func TestOptionHintsLimit(t *testing.T) {
+	is := is.New(t)
+
+	var got optionHints
+	is.NoErr(json.Unmarshal([]byte(`null`), &got, lenient))
+	is.Eq(len(got), 0)
+
+	is.NoErr(json.Unmarshal([]byte(`[{"value":"a","label":"Alpha"},{"value":"b","label":"Beta"}]`), &got, lenient))
+	is.Eq(got, optionHints{{Value: "a", Label: "Alpha"}, {Value: "b", Label: "Beta"}})
+
+	is.HasErr(json.Unmarshal([]byte(`{}`), &got, lenient))
+
+	// Build a JSON array of 1,000,000 empty objects (~3 MB). Unbounded
+	// []optionHint decoding would allocate over 32 MB of slice storage.
+	const count = 1_000_000
+	var buf bytes.Buffer
+	buf.Grow(count*3 + 2)
+	buf.WriteByte('[')
+	for i := range count {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.WriteString("{}")
+	}
+	buf.WriteByte(']')
+	input := buf.Bytes()
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	var hints optionHints
+	is.NoErr(json.Unmarshal(input, &hints, lenient))
+	runtime.ReadMemStats(&after)
+	is.Eq(len(hints), maxOptionHints)
+	// Skipping the extra elements allocates far less than the input
+	// size, instead of amplifying it by ~11x.
+	is.True(after.TotalAlloc-before.TotalAlloc < uint64(len(input)))
+}
+
 func TestSlug(t *testing.T) {
 	is := is.New(t)
 
@@ -650,6 +742,19 @@ const img = g.createImageData(c.width, c.height);
 			// A page that replaces document.querySelector and returns a
 			// multi-megabyte tagName.
 			_, _ = w.Write([]byte(`<!doctype html><script>document.querySelector = () => ({ tagName: "A".repeat(4 << 20) });</script>`))
+			return
+		case "/bigoptions":
+			// A page that intercepts the options array via
+			// Array.prototype and fills it with 50,000 empty objects.
+			_, _ = w.Write([]byte(`<!doctype html><select id="pick"><option value="a">A</option></select><script>
+Object.defineProperty(Array.prototype, 0, {
+  set(v) {
+    Object.defineProperty(this, 0, {value: v, writable: true, enumerable: true, configurable: true});
+    for (let i = 1; i < 50000; i++) this[i] = {};
+  },
+  configurable: true
+});
+</script>`))
 			return
 		case "/tall":
 			// A tall, incompressible canvas past maxFullHeight CSS pixels.
@@ -833,6 +938,12 @@ if (document.cookie === '') document.getElementById('httponly').style.display='b
 	is.HasErr(err)
 	is.True(strings.Contains(err.Error(), "not <select>"))
 	is.True(len(err.Error()) < 1024)
+
+	// A page that enlarges the select options array via Array.prototype
+	// hits maxEvalBytes before decoding and returns a short fixed error.
+	err = run([]string{"-out", out, srv.URL + "/bigoptions", "select=#pick:missing"})
+	is.HasErr(err)
+	is.True(strings.Contains(err.Error(), fmt.Sprintf("javascript result exceeds %d bytes", maxEvalBytes)))
 
 	// -full clips a very tall, incompressible page to maxFullHeight CSS
 	// pixels so the PNG and memory stay under the bound.

@@ -396,6 +396,10 @@ func (c *chrome) call(ctx context.Context, sessionID, method string, params any,
 			return fmt.Errorf("%s: %s", method, m.Error.Message)
 		}
 		if out != nil && len(m.Result) > 0 {
+			if raw, ok := out.(*jsontext.Value); ok {
+				*raw = m.Result
+				return nil
+			}
 			if err := json.Unmarshal(m.Result, out, lenient); err != nil {
 				return fmt.Errorf("%s: decode result: %w", method, err)
 			}

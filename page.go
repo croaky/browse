@@ -134,9 +134,32 @@ func (p *page) navigate(ctx context.Context, url string) error {
 	}
 }
 
+// maxEvalBytes is the largest Runtime.evaluate reply that eval accepts.
+// Action scripts return a bool, a point, or a select result with at
+// most maxOptionHints options cut to maxHintChars characters, all well
+// under 64 KB. Checking this limit before decoding stops a hostile
+// page from amplifying a 64 MB DevTools message into a large Go heap
+// allocation, while screenshots and screencasts keep maxMessageBytes.
+const maxEvalBytes = 64 << 10
+
 // eval runs a JavaScript expression in the page and decodes its value
 // into out. A thrown exception is the error.
 func (p *page) eval(ctx context.Context, expr string, out any) error {
+	params := map[string]any{"expression": expr, "returnByValue": true, "awaitPromise": true}
+	var raw jsontext.Value
+	if err := p.call(ctx, "Runtime.evaluate", params, &raw); err != nil {
+		return err
+	}
+	return decodeEval(raw, out)
+}
+
+func decodeEval(raw jsontext.Value, out any) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	if len(raw) > maxEvalBytes {
+		return fmt.Errorf("javascript result exceeds %d bytes", maxEvalBytes)
+	}
 	var res struct {
 		Result struct {
 			Value jsontext.Value `json:"value"`
@@ -148,9 +171,8 @@ func (p *page) eval(ctx context.Context, expr string, out any) error {
 			} `json:"exception"`
 		} `json:"exceptionDetails"`
 	}
-	params := map[string]any{"expression": expr, "returnByValue": true, "awaitPromise": true}
-	if err := p.call(ctx, "Runtime.evaluate", params, &res); err != nil {
-		return err
+	if err := json.Unmarshal(raw, &res, lenient); err != nil {
+		return fmt.Errorf("Runtime.evaluate: decode result: %w", err)
 	}
 	if ex := res.ExceptionDetails; ex != nil {
 		msg := ex.Text
@@ -309,11 +331,11 @@ func (p *page) selectOption(ctx context.Context, selector, text string) error {
 		return {found: true, tag, picked: true};
 	})()`, sel, want, maxHintChars, maxOptionHints)
 	var res struct {
-		Found   bool         `json:"found"`
-		Tag     string       `json:"tag"`
-		Picked  bool         `json:"picked"`
-		Count   int          `json:"count"`
-		Options []optionHint `json:"options"`
+		Found   bool        `json:"found"`
+		Tag     string      `json:"tag"`
+		Picked  bool        `json:"picked"`
+		Count   int         `json:"count"`
+		Options optionHints `json:"options"`
 	}
 	if err := p.eval(ctx, expr, &res); err != nil {
 		return err
@@ -335,7 +357,9 @@ func (p *page) selectOption(ctx context.Context, selector, text string) error {
 // they cross the protocol to keep normal replies small. A page that
 // replaces built-in prototypes or document.querySelector can still
 // send a larger reply, so maxMessageBytes in cdp.go bounds what Go
-// reads, and optionList and diagnostic in main bound the printed text.
+// reads, maxEvalBytes bounds what eval decodes, optionHints decodes
+// at most maxOptionHints elements, and optionList and diagnostic in
+// main bound the printed text.
 const (
 	maxOptionHints = 8
 	maxHintChars   = 200
@@ -345,6 +369,45 @@ const (
 type optionHint struct {
 	Value string `json:"value"`
 	Label string `json:"label"`
+}
+
+// optionHints decodes at most maxOptionHints elements from a JSON
+// array and skips the rest. This keeps decoded Go heap use constant
+// even when a hostile page returns millions of elements.
+type optionHints []optionHint
+
+func (h *optionHints) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	if dec.PeekKind() == 'n' {
+		_, err := dec.ReadToken()
+		*h = nil
+		return err
+	}
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return err
+	}
+	if tok.Kind() != '[' {
+		return fmt.Errorf("options: want array, got %s", tok.Kind())
+	}
+	var out []optionHint
+	for dec.PeekKind() != ']' {
+		if len(out) < maxOptionHints {
+			var opt optionHint
+			if err := json.UnmarshalDecode(dec, &opt, lenient); err != nil {
+				return err
+			}
+			out = append(out, opt)
+		} else {
+			if err := dec.SkipValue(); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return err
+	}
+	*h = out
+	return nil
 }
 
 // optionList writes the options for the error, each value and label
