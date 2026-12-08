@@ -69,13 +69,20 @@ type incoming struct {
 	Error     *cdpError      `json:"error"`
 }
 
-// lenient lets a message hold invalid UTF-8 and puts U+FFFD in its
-// place. A JavaScript string can hold a lone UTF-16 surrogate, and
-// Chrome sends it as a \ud800 escape. Without lenient, the reader
-// drops that reply and its call waits until the run times out. A
-// selector or a text from the command line can hold invalid UTF-8,
-// and without lenient its call fails.
-var lenient = jsontext.AllowInvalidUTF8(true)
+// lenient configures encoding/json/v2 for DevTools pipe traffic.
+// AllowInvalidUTF8 puts U+FFFD in place of invalid UTF-8, because a
+// JavaScript string can hold a lone UTF-16 surrogate (\ud800) and a
+// command-line selector or text can hold invalid UTF-8. Without it, the
+// reader drops that reply and its call waits until the run times out.
+// AllowDuplicateNames skips per-object member-name tracking. Without
+// it, jsontext records every object key while validating a
+// jsontext.Value, so a hostile page can amplify a reply with millions
+// of short distinct keys into hundreds of MB of Go heap before
+// decodeEval checks maxEvalBytes.
+var lenient = json.JoinOptions(
+	jsontext.AllowInvalidUTF8(true),
+	jsontext.AllowDuplicateNames(true),
+)
 
 type cdpError struct {
 	Code    int    `json:"code"`

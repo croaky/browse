@@ -632,6 +632,117 @@ func TestEvalLimit(t *testing.T) {
 	is.Eq(len(res.Options), 0)
 }
 
+// TestReadEvalManyMembers runs everywhere. A hostile Runtime.evaluate
+// reply with hundreds of thousands of distinct JSON object member names
+// must not amplify heap allocation in chrome.read before decodeEval
+// enforces maxEvalBytes.
+func TestReadEvalManyMembers(t *testing.T) {
+	const members = 400_000
+	buildFlat := func() []byte {
+		var b bytes.Buffer
+		b.Grow(members*10 + 64)
+		b.WriteString(`{"id":1,"result":{"result":{"value":{`)
+		for i := range members {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`"k`)
+			b.WriteString(strconv.Itoa(i))
+			b.WriteString(`":0`)
+		}
+		b.WriteString("}}}}\x00")
+		return b.Bytes()
+	}
+	buildNested := func() []byte {
+		const groups = 400
+		const perGroup = members / groups
+		var b bytes.Buffer
+		b.Grow(members*10 + groups*16 + 64)
+		b.WriteString(`{"id":1,"result":{"result":{"value":{`)
+		for g := range groups {
+			if g > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`"g`)
+			b.WriteString(strconv.Itoa(g))
+			b.WriteString(`":{`)
+			for i := range perGroup {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(`"k`)
+				b.WriteString(strconv.Itoa(i))
+				b.WriteString(`":0`)
+			}
+			b.WriteByte('}')
+		}
+		b.WriteString("}}}}\x00")
+		return b.Bytes()
+	}
+
+	for _, tc := range []struct {
+		name  string
+		build func() []byte
+	}{
+		{"flat", buildFlat},
+		{"nested", buildNested},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			payload := tc.build()
+
+			pr, pw := io.Pipe()
+			exited := make(chan struct{})
+			close(exited)
+			c := &chrome{
+				w:       &bytesReplyPipe{w: pw, reply: payload},
+				r:       bufio.NewReaderSize(pr, 1<<20),
+				stderr:  &stderrTail{},
+				exited:  exited,
+				pending: map[int]chan incoming{},
+				closed:  make(chan struct{}),
+			}
+			go c.read()
+			defer pr.Close()
+			defer pw.Close()
+
+			p := &page{c: c}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			var out any
+			err := p.eval(ctx, "1", &out)
+			runtime.ReadMemStats(&after)
+
+			is.HasErr(err)
+			is.Eq(err.Error(), fmt.Sprintf("javascript result exceeds %d bytes", maxEvalBytes))
+
+			alloc := after.TotalAlloc - before.TotalAlloc
+			t.Logf("%s: payload=%d bytes, TotalAlloc=%d bytes (%.2fx)", tc.name, len(payload), alloc, float64(alloc)/float64(len(payload)))
+			// readMessage slice growth and jsontext.Value copy stay
+			// within ~4x of payload; duplicate-name tracking was 16x-21x.
+			is.True(alloc < uint64(len(payload))*5)
+		})
+	}
+}
+
+type bytesReplyPipe struct {
+	w     *io.PipeWriter
+	reply []byte
+}
+
+func (p *bytesReplyPipe) Write(b []byte) (int, error) {
+	go func() {
+		_, _ = p.w.Write(p.reply)
+	}()
+	return len(b), nil
+}
+
+func (p *bytesReplyPipe) Close() error { return p.w.Close() }
+
 // TestOptionHintsLimit runs everywhere. Decoding an options array keeps
 // at most maxOptionHints elements and skips the rest, so an array of
 // one million empty objects allocates constant heap instead of growing
