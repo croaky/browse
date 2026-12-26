@@ -251,6 +251,38 @@ func TestSetCookies(t *testing.T) {
 	is.Eq(err.Error(), "chrome refused cookie session for http://localhost/")
 }
 
+// TestDenyDownloads runs everywhere. open denies downloads for the
+// whole browser before the first navigation, and fails if Chrome
+// refuses.
+func TestDenyDownloads(t *testing.T) {
+	is := is.New(t)
+
+	c, f := newFakeChrome(t, func(method string) string {
+		switch method {
+		case "Target.attachToTarget":
+			return `"result":{"sessionId":"S"}`
+		case "Page.navigate":
+			// The reply, then the load event as a second message.
+			return `"result":{}}` + "\x00" + `{"method":"Page.loadEventFired","sessionId":"S"`
+		}
+		return `"result":{}`
+	})
+	p, err := open(t.Context(), c, viewport{Width: 1, Height: 1, Scale: 1})
+	is.NoErr(err)
+	is.NoErr(p.navigate(t.Context(), "http://localhost/"))
+	deny := f.got[0]
+	is.Eq(deny.Method, "Browser.setDownloadBehavior")
+	is.Eq(deny.SessionID, "")
+	is.Eq(deny.Params.(map[string]any)["behavior"], any("deny"))
+	is.Eq(f.got[len(f.got)-1].Method, "Page.navigate")
+
+	c, f = newFakeChrome(t, func(string) string { return `"error":{"message":"no"}` })
+	_, err = open(t.Context(), c, viewport{})
+	is.HasErr(err)
+	is.Eq(err.Error(), "Browser.setDownloadBehavior: no")
+	is.Eq(len(f.got), 1)
+}
+
 // TestCookieScope drives the real browser with two host names that are
 // not loopback names to Chrome. A wrapper script maps *.test to this
 // machine and accepts the certificate of the local TLS server.
@@ -1062,6 +1094,11 @@ const img = g.createImageData(c.width, c.height);
 			// multi-megabyte tagName.
 			_, _ = w.Write([]byte(`<!doctype html><script>document.querySelector = () => ({ tagName: "A".repeat(4 << 20) });</script>`))
 			return
+		case "/attachment":
+			w.Header().Set("Content-Disposition", `attachment; filename="page-chosen.txt"`)
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprint(w, "harmless")
+			return
 		case "/bigoptions":
 			// A page that intercepts the options array via
 			// Array.prototype and fills it with 50,000 empty objects.
@@ -1224,6 +1261,11 @@ if (document.cookie === '') document.getElementById('httponly').style.display='b
 	err = run([]string{"-out", out, srv.URL + "/page", "select=#pick:c"})
 	is.HasErr(err)
 	is.True(strings.Contains(err.Error(), `select=#pick:c: no option "c" in "#pick"; want a value or label of: "" (None), "a" (Alpha), "b" (Beta)`))
+
+	// A URL that is a download is an error in browse's own words.
+	err = run([]string{"-out", out, srv.URL + "/attachment"})
+	is.HasErr(err)
+	is.Eq(err.Error(), "navigate "+srv.URL+"/attachment: the URL is a download, and browse saves no download")
 
 	// A match that is not a select says so.
 	err = run([]string{"-out", out, srv.URL + "/page", "select=#q:a"})

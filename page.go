@@ -52,9 +52,18 @@ type viewport struct {
 const phoneUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) " +
 	"AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
-// open creates a tab and attaches to it. It sets the viewport and
-// nothing else: cookies are the caller's next call.
+// open creates a tab and attaches to it. It denies downloads and sets
+// the viewport and nothing else: cookies are the caller's next call.
+//
+// The headless shell denies downloads by itself, but a full Chrome
+// saves them to the Downloads directory of the user. The call is for
+// the whole browser, so it also covers a popup that browse does not
+// attach to. eventsEnabled lets navigate see that a URL is a download.
 func open(ctx context.Context, c *chrome, v viewport) (*page, error) {
+	deny := map[string]any{"behavior": "deny", "eventsEnabled": true}
+	if err := c.call(ctx, "", "Browser.setDownloadBehavior", deny, nil); err != nil {
+		return nil, err
+	}
 	var t struct {
 		TargetID string `json:"targetId"`
 	}
@@ -136,6 +145,7 @@ func (p *page) setCookies(ctx context.Context, u *url.URL, cookies []cookie) err
 // errorText on the reply rather than as an error, so it is checked.
 func (p *page) navigate(ctx context.Context, url string) error {
 	loaded := p.c.subscribe("Page.loadEventFired", p.sessionID)
+	download := p.c.subscribe("Browser.downloadWillBegin", "")
 	var res struct {
 		ErrorText string `json:"errorText"`
 	}
@@ -143,6 +153,19 @@ func (p *page) navigate(ctx context.Context, url string) error {
 		return err
 	}
 	if res.ErrorText != "" {
+		// Chrome aborts a navigation that turns into a download, and
+		// its event can come after the reply. The message holds no
+		// file name or other text that the page chooses.
+		if res.ErrorText == "net::ERR_ABORTED" {
+			select {
+			case _, ok := <-download:
+				if ok {
+					return fmt.Errorf("navigate %s: the URL is a download, and browse saves no download", url)
+				}
+			case <-time.After(time.Second):
+			case <-ctx.Done():
+			}
+		}
 		return fmt.Errorf("navigate %s: %s", url, res.ErrorText)
 	}
 	select {

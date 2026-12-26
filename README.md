@@ -182,6 +182,10 @@ Each run starts the browser with a fresh temporary profile and removes
 it at exit. The run reads no cookie, history, or extension of the
 user's own profile and writes nothing to it.
 
+`browse` saves no download, with any browser binary. It tells Chrome to
+deny each one, so a page cannot put a file in your Downloads directory.
+A URL that is itself a download is an error that says so.
+
 The download has no checksum. Chrome for Testing publishes none, so a
 checksum here is one a person computes for each platform at each
 version, and a stale entry blocks a bump. The transfer is HTTPS from
@@ -297,10 +301,10 @@ port, so two runs at once do not race for a port and nothing listens on
 the machine. `browse` accepts at most 64 MB for one DevTools message
 and stops the run if Chrome sends more.
 
-The tool calls nineteen protocol methods. A library such as `chromedp`
+The tool calls twenty protocol methods. A library such as `chromedp`
 brings generated bindings for the whole protocol, tens of megabytes in
 the module cache and a binary about 15 MB larger, and it tracks Chrome
-releases. Nineteen methods by hand is smaller than the import, and
+releases. Twenty methods by hand is smaller than the import, and
 there is nothing to keep current.
 
 ## GitHub repo is a mirror
