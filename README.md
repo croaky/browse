@@ -123,9 +123,32 @@ BROWSE_COOKIE='session=abc123' browse http://localhost:3000/
 ```
 
 `BROWSE_COOKIE` is the shape of a `Cookie` header: `name=value` pairs
-separated by semicolons, set `HttpOnly` for the URL's host. Chrome
-sends each cookie to that host and no other, and page scripts cannot
-read it through `document.cookie`.
+separated by semicolons.
+
+The URL argument can come from text that an agent read, so the URL does
+not choose who receives the cookies. By default only a loopback host
+receives them: `localhost`, `127.0.0.0/8`, or `::1`. To send them to
+another host, name it in `BROWSE_COOKIE_HOSTS`. Split hosts with
+commas, and give no scheme or port. The list replaces the default, and
+each host must match exactly. With `BROWSE_COOKIE` set, a URL on any
+other host is an error before Chrome starts.
+
+```sh
+BROWSE_COOKIE='session=abc123' BROWSE_COOKIE_HOSTS=app.example.com \
+  browse https://app.example.com/
+```
+
+`browse` sets each cookie for the URL's host with these attributes:
+
+- `HttpOnly`: page scripts cannot read it through `document.cookie`.
+- `SameSite=Strict`: Chrome does not send it with a request that
+  another site starts.
+- `Secure`, for an `https` URL: Chrome does not send it over `http`.
+  Chrome treats `localhost` and loopback addresses as secure, so they
+  still receive it.
+
+Chrome sends each cookie to that host and no other. The port is not
+part of the scope, so another server on the same host receives it too.
 
 There is no header variable. Chrome sends an extra header to every
 host the page contacts: each third-party script, font, image, and
@@ -134,7 +157,10 @@ A run with `BROWSE_HEADER` set stops and says to use `BROWSE_COOKIE`.
 
 An app that wants an agent to see its pages writes a small wrapper
 that mints a session for a development user, puts it in
-`BROWSE_COOKIE`, and calls `browse`. This tool knows no app.
+`BROWSE_COOKIE`, and calls `browse`. This tool knows no app. The
+wrapper must build the URL from its app's host. It must not pass on any
+URL that an agent gives. If that host is not loopback, the wrapper sets
+`BROWSE_COOKIE_HOSTS` to it and does not keep an inherited value.
 
 ## The browser
 

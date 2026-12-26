@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -21,8 +22,12 @@ type page struct {
 }
 
 // cookie is one cookie the run sets before the first navigation. The
-// URL scopes it and HttpOnly hides it from scripts, so Chrome sends it
-// to that host and no other and document.cookie does not expose it.
+// URL host scopes it, so Chrome sends it to that host and no other.
+// The port is not part of the scope. HttpOnly hides it from scripts.
+// SameSite=Strict keeps it off a request that another site starts. For
+// an https URL it is also Secure, so Chrome does not send it over http
+// to a host such as app.example.com. run refuses a host that may not
+// receive BROWSE_COOKIE before Chrome starts.
 type cookie struct {
 	Name  string
 	Value string
@@ -93,20 +98,34 @@ func (p *page) call(ctx context.Context, method string, params any, out any) err
 	return p.c.call(ctx, p.sessionID, method, params, out)
 }
 
-// setCookies sets each cookie for url. Chrome answers success false
-// rather than an error for a cookie it will not store, such as a
-// Secure cookie on an http URL, so that answer becomes the error.
-func (p *page) setCookies(ctx context.Context, url string, cookies []cookie) error {
+// setCookies sets each cookie for the host of u. Chrome answers
+// success false rather than an error for a cookie it will not store,
+// such as one with a control character, so that answer becomes the
+// error.
+//
+// The URL Chrome gets holds only the scheme, host, and path that Go
+// parsed. So the cookie goes to the host that run checked, even if
+// Chrome reads the argument in another way.
+func (p *page) setCookies(ctx context.Context, u *url.URL, cookies []cookie) error {
+	scope := &url.URL{Scheme: strings.ToLower(u.Scheme), Host: u.Host, Path: u.Path, RawPath: u.RawPath}
+	target := scope.String()
 	for _, ck := range cookies {
 		var res struct {
 			Success bool `json:"success"`
 		}
-		params := map[string]any{"name": ck.Name, "value": ck.Value, "url": url, "httpOnly": true}
+		params := map[string]any{
+			"name":     ck.Name,
+			"value":    ck.Value,
+			"url":      target,
+			"httpOnly": true,
+			"secure":   scope.Scheme == "https",
+			"sameSite": "Strict",
+		}
 		if err := p.call(ctx, "Network.setCookie", params, &res); err != nil {
 			return err
 		}
 		if !res.Success {
-			return fmt.Errorf("chrome refused cookie %s for %s", ck.Name, url)
+			return fmt.Errorf("chrome refused cookie %s for %s", ck.Name, target)
 		}
 	}
 	return nil

@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -117,6 +118,213 @@ func TestParseCookies(t *testing.T) {
 
 	_, err = parseCookies("nocookie")
 	is.HasErr(err)
+}
+
+// TestCookieHost runs everywhere. With no list, only a loopback host
+// receives the cookie. A list replaces that default and matches exactly.
+func TestCookieHost(t *testing.T) {
+	is := is.New(t)
+
+	for _, c := range []struct{ host, list string }{
+		{"localhost", ""},
+		{"LocalHost.", ""},
+		{"127.0.0.1", ""},
+		{"127.9.9.9", " , "},
+		{"::1", ""},
+		{"::ffff:127.0.0.1", ""},
+		{"App.Example.com.", "other.test, app.example.com"},
+		{"::1", "[0:0:0:0:0:0:0:1]"},
+	} {
+		is.NoErr(checkCookieHost(c.host, c.list))
+	}
+	for _, c := range []struct{ host, list string }{
+		{"example.com", ""},
+		{"localhost.example.com", ""},
+		{"127.0.0.1.example.com", ""},
+		{"127.1", ""},
+		{"0.0.0.0", ""},
+		{"localhost", "app.example.com"},
+		{"evilapp.example.com", "app.example.com"},
+		{"app.example.com.evil.test", "app.example.com"},
+		{"example.com", "app.example.com"},
+		{"ban\u212a.test", "bank.test"},
+	} {
+		is.HasErr(checkCookieHost(c.host, c.list))
+	}
+	err := checkCookieHost("app.test", "app.test:3000")
+	is.HasErr(err)
+	is.Eq(err.Error(), `BROWSE_COOKIE_HOSTS: "app.test:3000": want a host name with no scheme, port, or path`)
+}
+
+// TestCookieHostRefused runs everywhere: run refuses the host before it
+// starts the browser, so the server gets no request, and the error
+// holds no cookie value.
+func TestCookieHostRefused(t *testing.T) {
+	is := is.New(t)
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		hits.Add(1)
+	}))
+	defer srv.Close()
+	t.Setenv("BROWSE_COOKIE", "session=s3cret")
+	t.Setenv("BROWSE_COOKIE_HOSTS", "app.test")
+
+	err := run([]string{srv.URL + "/"})
+	is.HasErr(err)
+	is.True(strings.Contains(err.Error(), `BROWSE_COOKIE is not for host "127.0.0.1"`))
+	is.True(!strings.Contains(err.Error(), "s3cret"))
+	is.Eq(hits.Load(), int32(0))
+}
+
+// fakeChrome is a Chrome that answers each call with its id and the
+// result that reply gives. It keeps each call in got.
+type fakeChrome struct {
+	w     *io.PipeWriter
+	reply func(method string) string
+	mu    sync.Mutex
+	got   []message
+}
+
+func (f *fakeChrome) Write(b []byte) (int, error) {
+	var m message
+	if err := json.Unmarshal(bytes.TrimSuffix(b, []byte{0}), &m, lenient); err != nil {
+		return 0, err
+	}
+	f.mu.Lock()
+	f.got = append(f.got, m)
+	f.mu.Unlock()
+	go fmt.Fprintf(f.w, "{\"id\":%d,%s}\x00", m.ID, f.reply(m.Method))
+	return len(b), nil
+}
+
+func (f *fakeChrome) Close() error { return f.w.Close() }
+
+func newFakeChrome(t *testing.T, reply func(method string) string) (*chrome, *fakeChrome) {
+	r, w := io.Pipe()
+	f := &fakeChrome{w: w, reply: reply}
+	exited := make(chan struct{})
+	close(exited)
+	c := &chrome{
+		w:       f,
+		r:       bufio.NewReader(r),
+		stderr:  &stderrTail{},
+		exited:  exited,
+		pending: map[int]chan incoming{},
+		closed:  make(chan struct{}),
+	}
+	go c.read()
+	t.Cleanup(func() { w.Close() })
+	return c, f
+}
+
+// TestSetCookies runs everywhere. Each cookie is HttpOnly and
+// SameSite=Strict, Secure for https only, and scoped by the URL that Go
+// parsed. A refusal by Chrome is an error.
+func TestSetCookies(t *testing.T) {
+	is := is.New(t)
+
+	for _, tc := range []struct {
+		raw, url string
+		secure   bool
+	}{
+		{"http://localhost:3000/a/b?q=1", "http://localhost:3000/a/b", false},
+		{"HTTPS://user@app.test/", "https://app.test/", true},
+	} {
+		c, f := newFakeChrome(t, func(string) string { return `"result":{"success":true}` })
+		u, err := checkURL(tc.raw)
+		is.NoErr(err)
+		p := &page{c: c}
+		is.NoErr(p.setCookies(t.Context(), u, []cookie{{Name: "session", Value: "abc"}}))
+		params := f.got[0].Params.(map[string]any)
+		is.Eq(params["url"], any(tc.url))
+		is.Eq(params["secure"], any(tc.secure))
+		is.Eq(params["httpOnly"], any(true))
+		is.Eq(params["sameSite"], any("Strict"))
+	}
+
+	c, _ := newFakeChrome(t, func(string) string { return `"result":{"success":false}` })
+	u, err := checkURL("http://localhost/")
+	is.NoErr(err)
+	err = (&page{c: c}).setCookies(t.Context(), u, []cookie{{Name: "session"}})
+	is.HasErr(err)
+	is.Eq(err.Error(), "chrome refused cookie session for http://localhost/")
+}
+
+// TestCookieScope drives the real browser with two host names that are
+// not loopback names to Chrome. A wrapper script maps *.test to this
+// machine and accepts the certificate of the local TLS server.
+func TestCookieScope(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: skipping the browser run")
+	}
+	is := is.New(t)
+
+	shell, err := chromePath(t.Context(), "")
+	is.NoErr(err)
+	wrapper := filepath.Join(t.TempDir(), "chrome")
+	script := "#!/bin/sh\nexec '" + shell + "' --host-resolver-rules='MAP *.test 127.0.0.1' --ignore-certificate-errors \"$@\"\n"
+	is.NoErr(os.WriteFile(wrapper, []byte(script), 0o755))
+
+	var mu sync.Mutex
+	seen := map[string]bool{} // "METHOD host/path" to "had the cookie"
+	var port, tlsPort string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, _ := net.SplitHostPort(r.Host)
+		_, cerr := r.Cookie("session")
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		mu.Lock()
+		seen[r.Method+" "+scheme+"://"+host+r.URL.Path] = cerr == nil
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/downgrade":
+			http.Redirect(w, r, "http://app.test:"+port+"/done", http.StatusFound)
+		case "/leave":
+			fmt.Fprintf(w, `<script>location = "http://other.test:%s/form"</script>`, port)
+		case "/form":
+			fmt.Fprintf(w, `<form method="post" action="http://app.test:%s/done"></form><script>document.forms[0].submit()</script>`, port)
+		default:
+			fmt.Fprint(w, `<div id="done">done</div>`)
+		}
+	})
+	plain := httptest.NewServer(handler)
+	defer plain.Close()
+	secure := httptest.NewTLSServer(handler)
+	defer secure.Close()
+	_, port, err = net.SplitHostPort(plain.Listener.Addr().String())
+	is.NoErr(err)
+	_, tlsPort, err = net.SplitHostPort(secure.Listener.Addr().String())
+	is.NoErr(err)
+
+	t.Setenv("BROWSE_COOKIE", "session=abc123")
+	t.Setenv("BROWSE_COOKIE_HOSTS", "app.test")
+	out := filepath.Join(t.TempDir(), "x.png")
+	for _, entry := range []string{
+		"https://app.test:" + tlsPort + "/downgrade",
+		"http://app.test:" + port + "/leave",
+	} {
+		err = run([]string{"-chrome", wrapper, "-out", out, entry, "sleep=1s", "wait=#done"})
+		is.NoErr(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for request, want := range map[string]bool{
+		"GET https://app.test/downgrade": true,
+		"GET http://app.test/done":       false,
+		"GET http://app.test/leave":      true,
+		"GET http://other.test/form":     false,
+		"POST http://app.test/done":      false,
+	} {
+		got, ok := seen[request]
+		t.Log(request, ok, got)
+		is.True(ok)
+		is.Eq(got, want)
+	}
 }
 
 // TestHeaderGone runs everywhere: run refuses BROWSE_HEADER before it

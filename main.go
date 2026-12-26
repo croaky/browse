@@ -36,13 +36,19 @@
 // Auth comes in through the environment, not flags, so a secret is
 // not in a process list or a shell history:
 //
-//	BROWSE_COOKIE  cookies for the URL's host: name=value; name2=value2
+//	BROWSE_COOKIE        cookies for the URL's host: name=value; name2=value2
+//	BROWSE_COOKIE_HOSTS  hosts that may receive them: app.example.com,staging.example.com
 //
-// Chrome sets each cookie HttpOnly for the URL's host, so it sends the
-// cookie to that host and no other and page scripts cannot read it
-// through document.cookie. There is no header variable: Chrome sends
-// an extra header to every host the page contacts, so a token in it
-// goes to each third-party script and redirect target too.
+// The URL argument can come from untrusted text, so it does not choose
+// who receives the secret. With no BROWSE_COOKIE_HOSTS, only a
+// loopback host receives the cookies: localhost, 127.0.0.0/8, or ::1.
+// With it, only a listed host does. Any other URL host is an error
+// before Chrome starts.
+//
+// Chrome sets each cookie HttpOnly and SameSite=Strict for the URL's
+// host, and Secure for an https URL. There is no header variable:
+// Chrome sends an extra header to every host the page contacts, so a
+// token in it goes to each third-party script and redirect target too.
 //
 // The browser is a pinned chrome-headless-shell from Chrome for
 // Testing, downloaded once into the user cache directory. -chrome or
@@ -66,9 +72,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -131,8 +139,10 @@ func usage(fs *flag.FlagSet) {
 	fmt.Fprintf(fs.Output(), "The first colon in a type or select argument divides the selector\n")
 	fmt.Fprintf(fs.Output(), "from the text. Write a colon in the selector as \\: .\n\n")
 	fmt.Fprintf(fs.Output(), "environment:\n")
-	fmt.Fprintf(fs.Output(), "  BROWSE_COOKIE  cookies for the URL's host: name=value; name2=value2\n")
-	fmt.Fprintf(fs.Output(), "  BROWSE_CHROME  a Chrome binary, instead of the pinned headless shell\n\n")
+	fmt.Fprintf(fs.Output(), "  BROWSE_COOKIE        cookies for the URL's host: name=value; name2=value2\n")
+	fmt.Fprintf(fs.Output(), "  BROWSE_COOKIE_HOSTS  hosts that may receive BROWSE_COOKIE, split by commas;\n")
+	fmt.Fprintf(fs.Output(), "                       default: loopback hosts only\n")
+	fmt.Fprintf(fs.Output(), "  BROWSE_CHROME        a Chrome binary, instead of the pinned headless shell\n\n")
 	fmt.Fprintf(fs.Output(), "flags:\n")
 	fs.PrintDefaults()
 }
@@ -169,6 +179,11 @@ func run(args []string) error {
 	cookies, err := parseCookies(os.Getenv("BROWSE_COOKIE"))
 	if err != nil {
 		return err
+	}
+	if len(cookies) > 0 {
+		if err := checkCookieHost(u.Hostname(), os.Getenv("BROWSE_COOKIE_HOSTS")); err != nil {
+			return err
+		}
 	}
 	if os.Getenv("BROWSE_HEADER") != "" {
 		return errors.New("BROWSE_HEADER is gone: Chrome sent it to every host the page contacted; use BROWSE_COOKIE, which goes to the URL's host only")
@@ -214,7 +229,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := p.setCookies(ctx, rawURL, cookies); err != nil {
+	if err := p.setCookies(ctx, u, cookies); err != nil {
 		return err
 	}
 	var cast *screencast
@@ -287,6 +302,56 @@ func checkURL(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("url %q: want an absolute http or https URL", raw)
 	}
 	return u, nil
+}
+
+// checkCookieHost refuses a URL host that may not receive
+// BROWSE_COOKIE. list is BROWSE_COOKIE_HOSTS, which comes from the same
+// trusted place as the secret. An empty list allows loopback hosts
+// only. A list replaces that default. Hosts match exactly, after
+// canonicalHost.
+func checkCookieHost(host, list string) error {
+	want := canonicalHost(host)
+	var allowed []string
+	for part := range strings.SplitSeq(list, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		name := entry
+		if strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
+			name = name[1 : len(name)-1]
+		}
+		if _, err := netip.ParseAddr(name); err != nil && strings.ContainsAny(name, ":/") {
+			return fmt.Errorf("BROWSE_COOKIE_HOSTS: %q: want a host name with no scheme, port, or path", entry)
+		}
+		allowed = append(allowed, canonicalHost(name))
+	}
+	if len(allowed) == 0 {
+		ip, err := netip.ParseAddr(want)
+		if want == "localhost" || (err == nil && ip.IsLoopback()) {
+			return nil
+		}
+	} else if slices.Contains(allowed, want) {
+		return nil
+	}
+	return fmt.Errorf("BROWSE_COOKIE is not for host %q: only loopback hosts receive it by default; whoever sets BROWSE_COOKIE names other hosts in BROWSE_COOKIE_HOSTS", host)
+}
+
+// canonicalHost gives one spelling for a host: ASCII letters in
+// lowercase, no trailing dot, and an IP address in its short form. It
+// does not change other letters, because Unicode case rules map some of
+// them to ASCII.
+func canonicalHost(host string) string {
+	host = strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, strings.TrimSuffix(host, "."))
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Unmap().String()
+	}
+	return host
 }
 
 // writeFile writes data to path and makes its directory first.

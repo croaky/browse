@@ -24,6 +24,15 @@ headless Chrome, runs caller-supplied actions, and writes a PNG or GIF.
 4. A local account on a shared Linux host, against the README install
    steps.
 
+## Cookie destination
+
+Adversary 2 can choose the URL. So the URL does not choose who receives
+`BROWSE_COOKIE`: only a loopback host does, or a host that
+`BROWSE_COOKIE_HOSTS` names. This rule covers the entry URL. Chrome's
+cookie rules cover redirects and subresources: the cookie is host-only,
+`SameSite=Strict`, and `Secure` for `https`. The port is not part of
+the scope.
+
 ## Accepted risks
 
 Resolve scanner findings in these areas as `accepted_risk` instead of
