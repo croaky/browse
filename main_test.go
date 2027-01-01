@@ -1322,13 +1322,16 @@ if (document.cookie === '') document.getElementById('httponly').style.display='b
 	// A page that repaints without end cannot hold the run past
 	// -timeout: the frame limit bounds the recording, and the encode
 	// stops at the deadline. The run either writes a GIF within the
-	// frame limit or reports the timeout.
+	// frame limit or reports the timeout. The encode checks the deadline
+	// between frames, and one frame can take seconds on a busy machine.
+	// So the limit here only catches a run that does not stop.
+	// TestWriteGIFDeadline proves the check itself.
 	start := time.Now()
 	noise := filepath.Join(dir, "noise.gif")
 	err = run([]string{"-timeout", "4s", "-out", out, "-video", noise, srv.URL + "/noise", "sleep=3s"})
 	elapsed := time.Since(start)
 	t.Logf("noise -video: %v after %s", err, elapsed)
-	is.True(elapsed < 6*time.Second)
+	is.True(elapsed < 30*time.Second)
 	if err != nil {
 		is.True(errors.Is(err, context.DeadlineExceeded))
 	} else {
